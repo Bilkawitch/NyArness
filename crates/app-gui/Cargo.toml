@@ -1,0 +1,12 @@
+[package]
+name = "app-gui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "NyArness desktop GUI (placeholder until the GUI plan lands)"
+
+[[bin]]
+name = "nyarness"
+path = "src/main.rs"
+
+[dependencies]

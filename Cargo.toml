@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-ipc",
+    "crates/gguf-inspector",
+    "crates/hw-telemetry",
+    "crates/storage-sqlite",
+    "crates/worker-host",
+    "crates/worker-mock",
+    "crates/backend-openai",
+    "crates/app-gui",
+]
+exclude = [
+    "crates/worker-llama",
+    "crates/worker-prism",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

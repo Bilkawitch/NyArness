@@ -1,0 +1,15 @@
+[package]
+name = "worker-mock"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Protocol-complete fake LLM worker used to develop the NyArness UI without GPU or models"
+
+[dependencies]
+anyhow = "1.0.105"
+core-ipc = { version = "0.1.0", path = "../core-ipc" }
+crossbeam-channel = "0.5.17"
+serde_json = "1.0.157"
+
+[dev-dependencies]
+worker-host = { path = "../worker-host" }

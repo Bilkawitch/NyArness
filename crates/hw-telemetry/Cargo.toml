@@ -1,0 +1,15 @@
+[package]
+name = "hw-telemetry"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Cross-platform RAM, CPU, VRAM and worker-process telemetry for NyArness"
+
+[dependencies]
+sysinfo = "0.40.5"
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+nvml-wrapper = "0.13.0"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
