@@ -59,7 +59,8 @@ NyArness (workspace)
 
 ## Быстрый старт
 
-Нужен актуальный стабильный Rust (edition 2024) и Cargo. На Windows для bundled SQLite и
+Нужен актуальный стабильный Rust (`edition = "2024"`, с поддержкой `let`-chains — Rust 1.88+;
+текущая проверенная сборка — `rustc 1.100.1`) и Cargo. На Windows для bundled SQLite и
 TLS-провайдера `ureq` требуется рабочая MSVC-сборка (`cc`/`cmake` из Build Tools);
 на Linux — обычный набор для сборки C/C++.
 
@@ -129,9 +130,13 @@ cargo run -p hw-telemetry --example dump
 ```
 
 Пример делает три снимка с интервалом 500 мс и печатает `HardwareSnapshot`. На Windows
-используются DXGI (все GPU) и NVML (NVIDIA: температура, ватты, утилизация, память
-процесса, если драйвер её отдаёт). Дубли интегрированных адаптеров DXGI схлопываются,
-`is_unified` выставляется для APU/iGPU, чтобы UI не складывал общий пул с RAM дважды.
+используются DXGI (перечисление адаптеров), PDH (`\GPU Adapter Memory(*)\Dedicated Usage`
+и `Shared Usage` по `AdapterLuid` для честной системной занятости, а не только процесса
+GUI), `D3DKMTQueryAdapterInfo` для сопоставления DXGI ↔ NVML по PCI-адресу и NVML (NVIDIA:
+температура, ватты, утилизация, память процесса, если драйвер её отдаёт). Если системный
+счётчик недоступен, `vram_used` / `shared_used` честно возвращают `None`. Дубли
+интегрированных адаптеров DXGI схлопываются, `is_unified` выставляется для APU/iGPU,
+чтобы UI не складывал общий пул с RAM дважды.
 
 ### Мок-воркер вручную
 

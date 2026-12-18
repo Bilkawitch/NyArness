@@ -1,8 +1,7 @@
+use super::nvml_common::nvml_snapshot;
 use super::{looks_like_unified, vendor_name};
 use crate::types::GpuSnapshot;
-use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
-use nvml_wrapper::enums::device::UsedGpuMemory;
-use nvml_wrapper::{Device, Nvml};
+use nvml_wrapper::Nvml;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -36,46 +35,6 @@ impl Platform {
     }
 }
 
-fn nvml_snapshot(nvml: &Nvml, index: u32, worker_pid: Option<u32>) -> Option<GpuSnapshot> {
-    let device = nvml.device_by_index(index).ok()?;
-    let name = device.name().ok()?;
-    let memory = device.memory_info().ok()?;
-    Some(GpuSnapshot {
-        index: 0,
-        name,
-        vendor: "NVIDIA".into(),
-        is_unified: false,
-        vram_total: memory.total,
-        vram_used: memory.used,
-        vram_worker_used: worker_pid.and_then(|pid| nvml_worker_used(&device, pid)),
-        shared_total: 0,
-        shared_used: 0,
-        util_pct: device.utilization_rates().ok().map(|u| u.gpu),
-        temp_c: device.temperature(TemperatureSensor::Gpu).ok(),
-        // NVML reports milliwatts.
-        power_w: device.power_usage().ok().map(|mw| mw as f32 / 1000.0),
-    })
-}
-
-fn nvml_worker_used(device: &Device<'_>, pid: u32) -> Option<u64> {
-    let mut used: Option<u64> = None;
-    let lists = [
-        device.running_compute_processes().ok(),
-        device.running_graphics_processes().ok(),
-    ];
-    for list in lists.into_iter().flatten() {
-        for process in list {
-            if process.pid != pid {
-                continue;
-            }
-            if let UsedGpuMemory::Used(bytes) = process.used_gpu_memory {
-                used = Some(used.map_or(bytes, |current| current.max(bytes)));
-            }
-        }
-    }
-    used
-}
-
 /// AMD/Intel GPUs exposed through DRM sysfs. NVIDIA cards are skipped because NVML
 /// already provides richer data and avoids double-counting the same physical GPU.
 fn sysfs_snapshots() -> Vec<GpuSnapshot> {
@@ -98,29 +57,25 @@ fn sysfs_snapshots() -> Vec<GpuSnapshot> {
             continue;
         }
         let vendor = vendor_name(vendor_id);
+        let device_id = read_u64(&device.join("device")).map(|id| id as u32);
 
-        let mut vram_total = read_u64(&device.join("mem_info_vram_total")).unwrap_or(0);
-        let mut vram_used = read_u64(&device.join("mem_info_vram_used")).unwrap_or(0);
-        if vram_total == 0 {
-            // Best-effort fallback for newer discrete Intel drivers.
-            vram_total = read_u64(&device.join("lmem_total_bytes")).unwrap_or(0);
-            vram_used = read_u64(&device.join("lmem_used_bytes")).unwrap_or(0);
-        }
+        let (vram_total, vram_used) = match read_u64(&device.join("mem_info_vram_total")) {
+            Some(total) if total > 0 => (total, read_u64(&device.join("mem_info_vram_used"))),
+            _ => {
+                // Best-effort fallback for newer discrete Intel drivers.
+                let total = read_u64(&device.join("lmem_total_bytes")).unwrap_or(0);
+                let used = read_u64(&device.join("lmem_used_bytes"));
+                (total, used)
+            }
+        };
         let shared_total = read_u64(&device.join("mem_info_gtt_total")).unwrap_or(0);
-        let shared_used = read_u64(&device.join("mem_info_gtt_used")).unwrap_or(0);
+        let shared_used = read_u64(&device.join("mem_info_gtt_used"));
         if vram_total == 0 && shared_total == 0 {
             continue;
         }
 
-        let card_name = card
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "card".into());
         let driver = read_driver(&device);
-        let name = match driver {
-            Some(driver) => format!("{vendor} GPU ({driver}, {card_name})"),
-            None => format!("{vendor} GPU ({card_name})"),
-        };
+        let name = format_sysfs_gpu_name(vendor, driver.as_deref(), vendor_id, device_id);
         let util_pct = read_u64(&device.join("gpu_busy_percent")).map(|v| v.min(100) as u32);
 
         out.push(GpuSnapshot {
@@ -139,6 +94,22 @@ fn sysfs_snapshots() -> Vec<GpuSnapshot> {
         });
     }
     out
+}
+
+/// Uses stable PCI identifiers instead of volatile DRM `cardN` numbering so
+/// `memory_calibrations` keyed by `gpu_name` remain valid across card reordering.
+fn format_sysfs_gpu_name(
+    vendor: &str,
+    driver: Option<&str>,
+    vendor_id: u32,
+    device_id: Option<u32>,
+) -> String {
+    match (driver, device_id) {
+        (Some(driver), Some(dev)) => format!("{vendor} GPU ({driver}, {vendor_id:04x}:{dev:04x})"),
+        (Some(driver), None) => format!("{vendor} GPU ({driver})"),
+        (None, Some(dev)) => format!("{vendor} GPU ({vendor_id:04x}:{dev:04x})"),
+        (None, None) => format!("{vendor} GPU"),
+    }
 }
 
 fn is_card_dir(path: &Path) -> bool {
@@ -167,5 +138,26 @@ fn read_u64(path: &Path) -> Option<u64> {
         u64::from_str_radix(hex, 16).ok()
     } else {
         value.parse().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sysfs_name_avoids_unstable_card_index() {
+        assert_eq!(
+            format_sysfs_gpu_name("AMD", Some("amdgpu"), 0x1002, Some(0x744c)),
+            "AMD GPU (amdgpu, 1002:744c)"
+        );
+        assert_eq!(
+            format_sysfs_gpu_name("Intel", None, 0x8086, Some(0x56a0)),
+            "Intel GPU (8086:56a0)"
+        );
+        assert_eq!(
+            format_sysfs_gpu_name("Intel", Some("i915"), 0x8086, None),
+            "Intel GPU (i915)"
+        );
     }
 }

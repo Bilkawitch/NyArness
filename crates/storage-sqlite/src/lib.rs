@@ -1,9 +1,11 @@
 //! SQLite storage for NyArness: branched chats, FTS5 search, launch presets and
 //! memory calibrations. Uses bundled SQLite in WAL mode.
 
+mod agent;
 mod presets;
 mod types;
 
+pub use agent::{AgentStepRow, AttachmentRow, McpServerRow, SkillRootRow};
 pub use types::{
     CalibrationQuery, Conversation, MemoryCalibration, Message, ModelPreset, NewMemoryCalibration,
     NewMessage, Role, SearchHit, now_unix,
@@ -389,12 +391,19 @@ impl Storage {
 }
 
 fn migrate(conn: &Connection) -> Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let mut version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == 0 {
         conn.execute_batch(SCHEMA_V1)
             .context("failed to apply SQLite schema v1")?;
-    } else if version > 1 {
-        bail!("SQLite schema version {version} is newer than this build supports (1)");
+        version = 1;
+    }
+    if version == 1 {
+        conn.execute_batch(agent::SCHEMA_V2)
+            .context("failed to apply SQLite schema v2")?;
+        version = 2;
+    }
+    if version > 2 {
+        bail!("SQLite schema version {version} is newer than this build supports (2)");
     }
     Ok(())
 }
@@ -461,5 +470,53 @@ mod tests {
             )
             .expect("FTS index must stay consistent after cascading deletes");
         assert!(storage.search_messages("gamma", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_and_persists_agent_records() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;")
+            .unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        let storage = Storage::from_conn(conn).unwrap();
+        let ver: i64 = storage
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ver, 2);
+
+        let conv = storage.create_conversation("Agent", "", 1).unwrap();
+        let msg = storage
+            .add_message(&NewMessage::new(conv.id, None, Role::Assistant, "done"))
+            .unwrap();
+        storage
+            .set_tool_setting("sandbox", "{\"timeout_secs\":30}")
+            .unwrap();
+        assert_eq!(
+            storage.get_tool_setting("sandbox").unwrap().as_deref(),
+            Some("{\"timeout_secs\":30}")
+        );
+        storage.upsert_skill_root("C:/skills", true).unwrap();
+        assert_eq!(storage.list_skill_roots().unwrap().len(), 1);
+        storage
+            .upsert_mcp_server("srv", "stdio", "python", "[]", "[]", true, "ask")
+            .unwrap();
+        assert_eq!(storage.list_mcp_servers().unwrap().len(), 1);
+        storage
+            .add_attachment(conv.id, Some(msg.id), "C:/a.txt", "a.txt", 12, "text/plain")
+            .unwrap();
+        assert_eq!(storage.list_attachments(conv.id).unwrap().len(), 1);
+        storage
+            .add_agent_step(msg.id, 0, "call_1", "grep_files", "{}", "hit", false, 12)
+            .unwrap();
+        assert_eq!(storage.list_agent_steps(msg.id).unwrap().len(), 1);
+
+        storage
+            .conn
+            .execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')",
+                [],
+            )
+            .expect("FTS integrity must remain clean after v1->v2 migration");
     }
 }

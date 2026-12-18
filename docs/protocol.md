@@ -45,13 +45,18 @@
   UI показывает неизвестные значения как есть.
 - Запрос закрывается ровно одним терминальным событием:
   - `LoadModel` → `Loaded` или `Error` с тем же `req_id`;
-  - `UnloadModel` → `Unloaded`;
+  - `UnloadModel` → `Unloaded` или `Error` с тем же `req_id`;
   - `Generate` → `GenerationStats` или `Error` с тем же `req_id`.
 - Пока запрос не закрыт, UI обязан принимать `Token` с его `req_id`. После
   терминального события события с этим `req_id` приходить не должны.
+- Числовые float-параметры (`tensor_split`, `temperature`, `top_p`, `min_p`,
+  `repeat_penalty`) должны быть конечными (`is_finite()`): `NaN`/`Inf` отклоняются на
+  стороне драйвера (`UiCommand::validate`), иначе `serde_json` молча превращает их в `null`.
 - Неизвестные поля в объектах следует игнорировать (текущий `serde`-десериализатор так и
-  делает). Новые необязательные поля добавляются с дефолтом; переименование/удаление
-  полей и смена единиц — ломающее изменение.
+  делает). Неизвестные значения `type` у `WorkerEvent` на текущей версии протокола
+  считаются ошибкой `bad_worker_output` (типы и воркеры обновляются синхронно). Новые
+  необязательные поля добавляются с дефолтом; переименование/удаление полей и смена единиц
+  — ломающее изменение.
 
 ## 3. Команды (`UiCommand`)
 
@@ -60,7 +65,7 @@
 | `probe` | — | Запросить `Capabilities`. Можно повторять. |
 | `load_model` | `req_id`, `cfg` | Загрузить модель/инициализировать контекст. |
 | `unload_model` | `req_id` | Выгрузить модель, отменить активную генерацию. |
-| `generate` | `req_id`, `prompt`, `sampling` | Запустить генерацию по готовой строке промпта. |
+| `generate` | `req_id`, `prompt`, `messages` (опционально), `tools` (опционально), `sampling` | Запустить генерацию по готовому `prompt` (локальные воркеры) или структурированным `messages` + `tools` (`worker-llama`, `backend-openai`). |
 | `cancel` | `req_id` | Отменить активный запрос `Generate` с этим `req_id`. |
 | `shutdown` | — | Завершить воркер. |
 
@@ -91,6 +96,7 @@
 | `repeat_penalty` | f32 | Штраф за повторы. |
 | `seed` | u64 или null | `null` — случайный seed на стороне бэкенда. |
 | `stop` | string[] | Стоп-строки; пустой массив — нет стоп-строк. |
+| `reasoning_effort` | string или отсутствует | Необязательный уровень размышления (`"none"`, `"low"`, `"medium"`, `"high"`). Пропускается на проводе при `None`. |
 
 Примеры команд:
 
@@ -138,18 +144,23 @@
 {"type":"shutdown"}
 ```
 
-`prompt` — уже готовая строка для модели. Если нужен шаблон чата из метаданных GGUF,
-его рендерит вызывающая сторона (UI) до отправки `Generate`.
+`prompt` — уже готовая строка для локальной модели. Если нужен шаблон чата из метаданных
+GGUF, его рендерит вызывающая сторона (UI) до отправки `Generate`. Необязательное поле
+`messages` (`[{ "role": "system" | "user" | "assistant", "content": "..." }]`,
+пропускается на проводе при `None`) позволяет HTTP-бэкендам сохранять структуру ролей
+вместо отправки плоской строки одним сообщением `user`.
 
 ## 4. События (`WorkerEvent`)
 
 | `type` | Поля | Когда приходит |
 |---|---|---|
-| `capabilities` | `backend`, `version`, `devices`, `supports_tensor_override`, `supports_kv_quant` | Ответ на `Probe`. |
+| `capabilities` | `backend`, `version`, `devices`, `supports_tensor_override`, `supports_kv_quant`, `supports_tools` | Ответ на `Probe`. |
 | `load_progress` | `req_id`, `progress`, `stage` | Во время `LoadModel`; прогресс не убывает. |
 | `loaded` | `req_id`, `placement`, `load_ms` | Успешное завершение `LoadModel`. |
 | `unloaded` | `req_id` | Завершение `UnloadModel`. |
 | `token` | `req_id`, `text` | Очередной фрагмент ответа; конкатенация в порядке прихода даёт текст. |
+| `reasoning_token` | `req_id`, `text` | Необязательный фрагмент размышления (`reasoning_content`) отдельно от основного ответа. |
+| `tool_calls` | `req_id`, `calls` | Завершённые вызовы инструментов (`[{id, name, arguments}]`), отправляются до `generation_stats` с `stop_reason: "tool_calls"`. |
 | `generation_stats` | `req_id`, `prompt_tokens`, `prompt_ms`, `eval_tokens`, `eval_ms`, `kv_used_tokens`, `stop_reason` | Терминальное событие успешной/отменённой генерации. |
 | `log` | `level`, `text` | Необязательное диагностическое сообщение от бэкенда. |
 | `error` | `req_id` (число или null), `code`, `message` | Ошибка запроса или общая ошибка канала/воркера. |
@@ -242,7 +253,8 @@
   без отдельного prefill-этапа это время до первого токена, TTFT).
 - `eval_tokens` — сгенерированные токены; `eval_ms` — время генерации после prefill/до
   первого токена. Для не-потокового JSON-ответа `eval_ms = 0.0`, а `prompt_ms` — полное
-  время ответа. `eval_tps` по проводу не передаётся: UI считает `eval_tokens / (eval_ms / 1000)`.
+  время ответа. `eval_tps` по проводу не передаётся: UI считает
+  `eval_tokens / (eval_ms / 1000)` только при `eval_ms > 0.0` (иначе `None`/«—»).
 - `kv_used_tokens` — сколько токенов занимает контекст в KV-кэше (для удалённых бэкендов
   всегда `0`: кэш непрозрачен).
 - Если бэкенд не смог получить точные числа (например, сервер не прислал `usage`),
@@ -355,14 +367,16 @@ UI → `shutdown` (или закрывает `stdin`). Воркер отменя
 - `LoadModel` — логическая загрузка: сразу `Loaded` с пустой раскладкой
   (`total_layers: 0`, `devices: []`, `exact_from_backend: false`, `load_ms: 0`).
   Идентификатор удалённой модели задаётся `OpenAiConfig::model`; `LoadConfig::model_path`
-  игнорируется. `models` в `Capabilities` пуст, `supports_tensor_override` и
+  игнорируется. `devices` в `Capabilities` пуст, `supports_tensor_override` и
   `supports_kv_quant` — `false`.
 - В тело запроса попадают только стандартные поля Chat Completions:
-  `model`, `messages: [{role:"user", content: prompt}]`, `stream: true`, `max_tokens`,
-  `temperature`, `top_p`, а также `seed`, если он задан, и `stop`, если список не пуст.
+  `model`, `messages` (из `UiCommand::Generate::messages`, если передан непустой список,
+  иначе `[{role:"user", content: prompt}]`), `stream: true`, `max_tokens`,
+  `temperature`, `top_p`, а также `seed`, `stop` и `reasoning_effort`, если они заданы.
   `top_k`, `min_p`, `repeat_penalty` не отправляются.
 - Ответ читается как SSE (`Content-Type: text/event-stream`): каждый непустой
-  `data:`-чанк с `choices[0].delta.content` даёт `Token`; `finish_reason` запоминается;
+  `data:`-чанк с `choices[0].delta.content` даёт `Token`, а с
+  `choices[0].delta.reasoning_content` / `delta.reasoning` — `ReasoningToken`; `finish_reason` запоминается;
   `usage` (если есть) даёт точные `prompt_tokens`/`eval_tokens`; `data: [DONE]`
   завершает поток. Не-SSE JSON-ответ (`choices[0].message.content`) поддерживается как
   fallback и даёт один `Token`.

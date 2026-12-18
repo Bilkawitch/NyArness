@@ -90,6 +90,8 @@ impl AppState {
                 head_dim: 128,
                 is_moe: false,
                 moe_exps_frac: 0.0,
+                path: None,
+                gguf: None,
             },
             ModelSpec {
                 name: "Llama-3.1-8B-Q4_K_M.gguf".into(),
@@ -99,6 +101,8 @@ impl AppState {
                 head_dim: 128,
                 is_moe: false,
                 moe_exps_frac: 0.0,
+                path: None,
+                gguf: None,
             },
             ModelSpec {
                 name: "Qwen2.5-14B-Q4_K_M.gguf".into(),
@@ -108,6 +112,8 @@ impl AppState {
                 head_dim: 128,
                 is_moe: false,
                 moe_exps_frac: 0.0,
+                path: None,
+                gguf: None,
             },
             ModelSpec {
                 name: "Qwen3-MoE-30B-A3B-Q4.gguf".into(),
@@ -117,6 +123,8 @@ impl AppState {
                 head_dim: 128,
                 is_moe: true,
                 moe_exps_frac: 0.72,
+                path: None,
+                gguf: None,
             },
         ];
         state.model_idx = 1;
@@ -235,6 +243,21 @@ fn demo_telemetry() -> TelemetryData {
             },
         ],
         last_prefill_tps: 128.0,
+        has_live_hw: false,
+        has_live_gpu: false,
+        gpu_is_unified: false,
+        ram_total_gib: 0.0,
+        ram_used_gib: 0.0,
+        ram_available_gib: 0.0,
+        worker_rss_gib: None,
+        vram_total_gib: None,
+        vram_used_gib: None,
+        vram_worker_gib: None,
+        shared_total_gib: None,
+        shared_used_gib: None,
+        gpu_util_opt: None,
+        temp_c_opt: None,
+        power_w_opt: None,
     }
 }
 

@@ -12,13 +12,16 @@ pub struct GpuSnapshot {
     /// Dedicated VRAM (or the unified pool's carve-out reported by the OS/driver).
     pub vram_total: u64,
     /// Total VRAM currently in use by the whole system (OS, browser, games, our worker).
-    pub vram_used: u64,
+    /// `None` when the OS/driver does not expose a system-wide counter (never falls back
+    /// to this GUI process's own usage).
+    pub vram_used: Option<u64>,
     /// VRAM attributed specifically to the NyArness worker process. NVML only today;
     /// `None` means "not attributable" (e.g. WDDM, AMD/Intel), not zero.
     pub vram_worker_used: Option<u64>,
     /// DXGI `SharedSystemMemory` on Windows / GTT size on Linux.
     pub shared_total: u64,
-    pub shared_used: u64,
+    /// System-wide shared GPU memory in use. `None` when no system-wide counter is available.
+    pub shared_used: Option<u64>,
     pub util_pct: Option<u32>,
     pub temp_c: Option<u32>,
     pub power_w: Option<f32>,

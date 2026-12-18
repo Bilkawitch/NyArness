@@ -13,6 +13,10 @@ const MAX_TENSORS: u64 = 1_000_000;
 const MAX_METADATA_KV: u64 = 1_000_000;
 const MAX_ALIGNMENT: u64 = 1 << 20;
 const MAX_BLOCK_COUNT: u32 = 65_536;
+/// Minimum serialized size of a tensor table entry: name len (8) + n_dims (4) + type (4) + offset (8).
+const MIN_TENSOR_ENTRY_BYTES: u64 = 24;
+const MAX_PREALLOC_TENSORS: usize = 4096;
+const MAX_PREALLOC_ARRAY_ELEMS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MetaValue {
@@ -80,6 +84,8 @@ pub struct GgufSummary {
     pub key_dim: u32,
     pub value_dim: u32,
     pub sliding_window: Option<u32>,
+    pub split_no: Option<u32>,
+    pub split_count: Option<u32>,
     pub chat_template: Option<String>,
     pub tensors: Vec<TensorInfo>,
     pub metadata: HashMap<String, MetaValue>,
@@ -128,10 +134,19 @@ impl Reader {
         Ok(u64::from_le_bytes(b))
     }
 
+    fn remaining_bytes(&mut self) -> Result<u64> {
+        let pos = self.inner.stream_position()?;
+        Ok(self.file_size.saturating_sub(pos))
+    }
+
     fn read_string(&mut self) -> Result<String> {
         let len = self.read_u64()?;
         if len > MAX_STR_LEN {
             bail!("GGUF string length {len} exceeds cap of {MAX_STR_LEN} bytes");
+        }
+        let remaining = self.remaining_bytes()?;
+        if len > remaining {
+            bail!("truncated GGUF: string length {len} exceeds remaining {remaining} bytes");
         }
         let len = usize::try_from(len).context("GGUF string length does not fit in memory")?;
         let mut buf = vec![0u8; len];
@@ -140,6 +155,11 @@ impl Reader {
     }
 
     fn skip(&mut self, bytes: u64) -> Result<()> {
+        // Avoid stream_position() + seek() syscalls when skipping small scalars.
+        if bytes <= 8 {
+            let mut scratch = [0u8; 8];
+            return self.read_exact(&mut scratch[..bytes as usize]);
+        }
         let pos = self.inner.stream_position()?;
         let end = pos
             .checked_add(bytes)
@@ -232,7 +252,8 @@ fn read_value(rd: &mut Reader, vtype: u32, depth: u32) -> Result<MetaValue> {
                 skip_array_elements(rd, elem_type, count, depth + 1)?;
                 MetaValue::SkippedArray { count }
             } else {
-                let mut items = Vec::with_capacity(count as usize);
+                let cap = (count as usize).min(MAX_PREALLOC_ARRAY_ELEMS);
+                let mut items = Vec::with_capacity(cap);
                 for _ in 0..count {
                     items.push(read_value(rd, elem_type, depth + 1)?);
                 }
@@ -248,6 +269,7 @@ fn read_value(rd: &mut Reader, vtype: u32, depth: u32) -> Result<MetaValue> {
 
 fn keep_metadata_key(key: &str) -> bool {
     key.starts_with("general.")
+        || key.starts_with("split.")
         || key == "tokenizer.chat_template"
         || key.ends_with(".block_count")
         || key.ends_with(".context_length")
@@ -303,7 +325,17 @@ pub fn inspect_gguf(path: impl AsRef<Path>) -> Result<GgufSummary> {
         }
     }
 
-    let mut tensors = Vec::with_capacity(tensor_count as usize);
+    let remaining = rd.remaining_bytes()?;
+    let min_table_bytes = tensor_count
+        .checked_mul(MIN_TENSOR_ENTRY_BYTES)
+        .context("GGUF tensor table size overflow")?;
+    if min_table_bytes > remaining {
+        bail!(
+            "truncated GGUF: tensor count {tensor_count} requires at least {min_table_bytes} bytes, only {remaining} remain"
+        );
+    }
+
+    let mut tensors = Vec::with_capacity((tensor_count as usize).min(MAX_PREALLOC_TENSORS));
     for index in 0..tensor_count {
         let name = rd
             .read_string()
@@ -328,12 +360,19 @@ pub fn inspect_gguf(path: impl AsRef<Path>) -> Result<GgufSummary> {
     }
 
     let alignment = match metadata.get("general.alignment") {
-        Some(value) => value.as_u64().unwrap_or(1).max(1),
+        Some(value) => {
+            let align = value
+                .as_u64()
+                .context("invalid general.alignment metadata type (expected unsigned integer)")?;
+            if align == 0 || align > MAX_ALIGNMENT || !align.is_power_of_two() {
+                bail!(
+                    "invalid GGUF alignment {align}: must be a non-zero power of two <= {MAX_ALIGNMENT}"
+                );
+            }
+            align
+        }
         None => 32,
     };
-    if alignment > MAX_ALIGNMENT {
-        bail!("GGUF alignment {alignment} exceeds sanity cap {MAX_ALIGNMENT}");
-    }
 
     let cursor = rd.inner.stream_position()?;
     let remainder = cursor % alignment;
@@ -372,6 +411,11 @@ pub fn inspect_gguf(path: impl AsRef<Path>) -> Result<GgufSummary> {
         .to_owned();
     let key = |suffix: &str| format!("{arch}.{suffix}");
     let get_u32 = |key: &str| metadata.get(key).and_then(MetaValue::as_u32);
+    let get_u32_or_max = |key: &str| match metadata.get(key) {
+        Some(MetaValue::Array(items)) => items.iter().filter_map(MetaValue::as_u32).max(),
+        Some(value) => value.as_u32(),
+        None => None,
+    };
 
     let block_count = get_u32(&key("block_count")).unwrap_or(0);
     if block_count > MAX_BLOCK_COUNT {
@@ -403,9 +447,11 @@ pub fn inspect_gguf(path: impl AsRef<Path>) -> Result<GgufSummary> {
 
     let embedding_length = get_u32(&key("embedding_length")).unwrap_or(0);
     let fallback_head_dim = embedding_length.checked_div(head_count).unwrap_or(0);
-    let key_dim = get_u32(&key("attention.key_length")).unwrap_or(fallback_head_dim);
-    let value_dim = get_u32(&key("attention.value_length")).unwrap_or(key_dim);
-    let sliding_window = get_u32(&key("attention.sliding_window")).filter(|&v| v > 0);
+    let key_dim = get_u32_or_max(&key("attention.key_length")).unwrap_or(fallback_head_dim);
+    let value_dim = get_u32_or_max(&key("attention.value_length")).unwrap_or(key_dim);
+    let sliding_window = get_u32_or_max(&key("attention.sliding_window")).filter(|&v| v > 0);
+    let split_no = get_u32("split.no");
+    let split_count = get_u32("split.count");
     let chat_template = metadata
         .get("tokenizer.chat_template")
         .and_then(MetaValue::as_str)
@@ -424,6 +470,8 @@ pub fn inspect_gguf(path: impl AsRef<Path>) -> Result<GgufSummary> {
         key_dim,
         value_dim,
         sliding_window,
+        split_no,
+        split_count,
         chat_template,
         tensors,
         metadata,

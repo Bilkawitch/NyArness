@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use gguf_inspector::{
-    GgufSummary, TensorGroup, classify_tensor, estimate_kv_per_layer, estimate_kv_total,
-    inspect_gguf, kv_estimate_caveat, kv_estimate_is_approximate, layer_breakdown,
-    total_tensor_bytes,
+    GgufSummary, TensorGroup, classify_tensor, estimate_kv_per_layer, estimate_kv_range,
+    estimate_kv_total, inspect_gguf, kv_estimate_caveat, kv_estimate_is_approximate,
+    layer_breakdown, total_tensor_bytes,
 };
 use std::path::PathBuf;
 
@@ -111,6 +111,12 @@ fn print_human(summary: &GgufSummary, args: &Args) {
     if let Some(sw) = summary.sliding_window {
         println!("  sliding window: {sw}");
     }
+    if let Some(count) = summary.split_count
+        && count > 1
+    {
+        let shard = summary.split_no.map(|no| no + 1).unwrap_or(1);
+        println!("  shard:          {shard} / {count} (weights in this file only)");
+    }
     println!(
         "  chat template:  {}",
         if summary.chat_template.is_some() {
@@ -122,6 +128,7 @@ fn print_human(summary: &GgufSummary, args: &Args) {
 
     let per_layer = estimate_kv_per_layer(summary, args.n_ctx, &args.kv_k, &args.kv_v);
     let total = estimate_kv_total(summary, args.n_ctx, &args.kv_k, &args.kv_v);
+    let range = estimate_kv_range(summary, args.n_ctx, &args.kv_k, &args.kv_v);
     println!(
         "  KV per layer:   {} ({} bytes; n_ctx={}, k={}, v={})",
         fmt_bytes(per_layer),
@@ -130,7 +137,17 @@ fn print_human(summary: &GgufSummary, args: &Args) {
         args.kv_k,
         args.kv_v
     );
-    println!("  KV total:       {} ({} bytes)", fmt_bytes(total), total);
+    if range.min_bytes < range.max_bytes {
+        println!(
+            "  KV total:       {}..{} ({}..{} bytes; min=all SWA, max=full n_ctx)",
+            fmt_bytes(range.min_bytes),
+            fmt_bytes(range.max_bytes),
+            range.min_bytes,
+            range.max_bytes
+        );
+    } else {
+        println!("  KV total:       {} ({} bytes)", fmt_bytes(total), total);
+    }
     let quality = if kv_estimate_is_approximate(summary) {
         format!(
             "approximate: {}",

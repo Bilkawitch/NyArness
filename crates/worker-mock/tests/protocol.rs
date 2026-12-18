@@ -81,11 +81,13 @@ fn expect_capabilities(worker: &WorkerProcess) {
             devices,
             supports_tensor_override,
             supports_kv_quant,
+            supports_tools,
         } => {
             assert_eq!(backend, "mock");
             assert!(!version.is_empty());
             assert!(supports_tensor_override);
             assert!(supports_kv_quant);
+            assert!(!supports_tools);
             assert!(devices.iter().any(|d| d.id == "CUDA0" && d.vram_total > 0));
             assert!(devices.iter().any(|d| d.id == "CPU" && d.vram_total == 0));
         }
@@ -201,6 +203,8 @@ fn probe_load_generate_and_stderr_capture_work_through_the_host() {
         .send(UiCommand::Generate {
             req_id: 20,
             prompt: "hello mock worker".into(),
+            messages: None,
+            tools: None,
             sampling,
         })
         .unwrap();
@@ -265,6 +269,8 @@ fn generate_before_load_is_rejected() {
         .send(UiCommand::Generate {
             req_id: 7,
             prompt: "too early".into(),
+            messages: None,
+            tools: None,
             sampling: SamplingParams::default(),
         })
         .unwrap();
@@ -297,6 +303,8 @@ fn cancel_stop_sequences_and_unload_follow_the_protocol() {
         .send(UiCommand::Generate {
             req_id: 2,
             prompt: "cancel me".into(),
+            messages: None,
+            tools: None,
             sampling: long_sampling,
         })
         .unwrap();
@@ -337,6 +345,8 @@ fn cancel_stop_sequences_and_unload_follow_the_protocol() {
         .send(UiCommand::Generate {
             req_id: 3,
             prompt: "after cancel".into(),
+            messages: None,
+            tools: None,
             sampling: three,
         })
         .unwrap();
@@ -378,6 +388,8 @@ fn cancel_stop_sequences_and_unload_follow_the_protocol() {
         .send(UiCommand::Generate {
             req_id: 4,
             prompt: "stop early".into(),
+            messages: None,
+            tools: None,
             sampling: stop_sampling,
         })
         .unwrap();
@@ -425,6 +437,8 @@ fn cancel_stop_sequences_and_unload_follow_the_protocol() {
         .send(UiCommand::Generate {
             req_id: 6,
             prompt: "unloaded".into(),
+            messages: None,
+            tools: None,
             sampling: one,
         })
         .unwrap();

@@ -1,7 +1,7 @@
 use gguf_inspector::{
-    GgufSummary, MetaValue, TensorGroup, classify_tensor, estimate_kv_per_layer, estimate_kv_total,
-    inspect_gguf, kv_estimate_caveat, kv_estimate_is_approximate, layer_breakdown,
-    layer_weight_bytes, total_tensor_bytes,
+    GgufSummary, MetaValue, TensorGroup, classify_tensor, estimate_kv_per_layer, estimate_kv_range,
+    estimate_kv_total, inspect_gguf, kv_estimate_caveat, kv_estimate_is_approximate,
+    layer_breakdown, layer_weight_bytes, total_tensor_bytes,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -352,9 +352,13 @@ fn parses_v2_defaults_fallback_dims_and_sliding_window() {
     assert_eq!(summary.chat_template, None);
     assert_eq!(layer_weight_bytes(&summary), vec![32]);
 
-    // Context is capped by the sliding window: 1024 * 2 * 8 * (2 + 2).
-    assert_eq!(estimate_kv_per_layer(&summary, 4096, "f16", "f16"), 65_536);
-    assert_eq!(estimate_kv_total(&summary, 4096, "f16", "f16"), 65_536);
+    // Conservative estimate uses full n_ctx (4096 * 2 * 8 * 4 = 262_144), while the range
+    // reports the all-SWA floor (1024 * 2 * 8 * 4 = 65_536).
+    assert_eq!(estimate_kv_per_layer(&summary, 4096, "f16", "f16"), 262_144);
+    assert_eq!(estimate_kv_total(&summary, 4096, "f16", "f16"), 262_144);
+    let range = estimate_kv_range(&summary, 4096, "f16", "f16");
+    assert_eq!(range.min_bytes, 65_536);
+    assert_eq!(range.max_bytes, 262_144);
     assert!(kv_estimate_is_approximate(&summary));
     assert!(
         kv_estimate_caveat(&summary)
@@ -393,8 +397,10 @@ fn supports_custom_alignment_and_per_layer_kv_heads() {
             .unwrap()
             .contains("head_count_kv")
     );
-    // Approximate formula still uses the max kv-head value: 128 * 2 * 16 * (0.5625 + 1.0625).
+    // Per-layer helper reports the max-head layer, while total sums exact per-layer heads:
+    // layer 0 has 2 heads (6656 bytes), layer 1 has 0 heads (0 bytes).
     assert_eq!(estimate_kv_per_layer(&summary, 128, "q4_0", "q8_0"), 6656);
+    assert_eq!(estimate_kv_total(&summary, 128, "q4_0", "q8_0"), 6656);
 }
 
 #[test]
@@ -447,4 +453,62 @@ fn rejects_oversized_string_and_truncated_tensor_section() {
     bytes.pop().unwrap();
     let err = inspect_bytes(&bytes).unwrap_err().to_string();
     assert!(err.contains("truncated GGUF"), "unexpected error: {err}");
+}
+
+#[test]
+fn rejects_invalid_alignment_and_absurd_tensor_count() {
+    for bad in [0u32, 3, 24] {
+        let kvs = [Kv::u32("general.alignment", bad)];
+        let bytes = build(3, None, &kvs, &[], 0);
+        let err = inspect_bytes(&bytes).unwrap_err().to_string();
+        assert!(err.contains("invalid GGUF alignment"), "align={bad}: {err}");
+    }
+
+    let kvs = [Kv::str("general.alignment", "32")];
+    let bytes = build(3, None, &kvs, &[], 0);
+    let err = inspect_bytes(&bytes).unwrap_err().to_string();
+    assert!(
+        err.contains("invalid general.alignment metadata type"),
+        "unexpected error: {err}"
+    );
+
+    // Claims 500_000 tensors in a 24-byte file: must fail before preallocating.
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&500_000u64.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    let err = inspect_bytes(&bytes).unwrap_err().to_string();
+    assert!(err.contains("truncated GGUF"), "unexpected error: {err}");
+}
+
+#[test]
+fn keeps_split_metadata_infers_missing_block_count_and_handles_empty_kv_heads() {
+    let kvs = [
+        Kv::str("general.architecture", "llama"),
+        Kv::u32("split.no", 0),
+        Kv::u32("split.count", 2),
+        Kv::u32("llama.embedding_length", 64),
+        Kv::u32("llama.attention.head_count", 4),
+    ];
+    let tensors = [TensorSpec {
+        name: "blk.2.attn_q.weight",
+        dims: &[64, 64],
+        ggml_type: 0,
+        offset: 0,
+    }];
+    let bytes = build(3, Some(32), &kvs, &tensors, 64);
+    let mut summary = inspect_bytes(&bytes).unwrap();
+    assert_eq!(summary.split_no, Some(0));
+    assert_eq!(summary.split_count, Some(2));
+    assert!(summary.metadata.contains_key("split.count"));
+
+    // block_count was omitted (0), yet blk.2 is still included in layer_breakdown.
+    let layers = layer_breakdown(&summary);
+    assert_eq!(layers.len(), 3);
+    assert_eq!(layers[2].attn, 64);
+
+    // Empty per-layer head_count_kv vec must never panic.
+    summary.head_count_kv_per_layer = Some(Vec::new());
+    let _ = kv_estimate_caveat(&summary);
 }

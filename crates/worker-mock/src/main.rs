@@ -149,6 +149,7 @@ fn main() -> Result<()> {
                 devices: mock_devices(),
                 supports_tensor_override: true,
                 supports_kv_quant: true,
+                supports_tools: false,
             }),
             UiCommand::LoadModel { req_id, cfg } => {
                 loaded = Some(handle_load(req_id, &cfg, timing, &emitter));
@@ -161,6 +162,8 @@ fn main() -> Result<()> {
             UiCommand::Generate {
                 req_id,
                 prompt,
+                messages: _,
+                tools: _,
                 sampling,
             } => {
                 handle_generate(

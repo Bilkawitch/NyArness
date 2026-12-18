@@ -2,6 +2,8 @@
 mod fallback;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod nvml_common;
 #[cfg(target_os = "windows")]
 mod windows;
 

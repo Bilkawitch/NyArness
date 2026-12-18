@@ -22,3 +22,6 @@
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Generated knowledge graph
+/graphify-out/

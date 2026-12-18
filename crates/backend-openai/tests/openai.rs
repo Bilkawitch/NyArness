@@ -1,5 +1,8 @@
 use backend_openai::{OpenAiConfig, OpenAiDriver};
-use core_ipc::{BackendDriver, LoadConfig, SamplingParams, UiCommand, WorkerEvent};
+use core_ipc::{
+    BackendDriver, ChatMessage, LoadConfig, SamplingParams, ToolCall, ToolDef, UiCommand,
+    WorkerEvent,
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -264,12 +267,14 @@ fn probe_and_load(driver: &mut OpenAiDriver, req_id: u64) {
             devices,
             supports_tensor_override,
             supports_kv_quant,
+            supports_tools,
             ..
         } => {
             assert_eq!(backend, "openai");
             assert!(devices.is_empty());
             assert!(!supports_tensor_override);
             assert!(!supports_kv_quant);
+            assert!(supports_tools);
         }
         other => panic!("unexpected event: {other:?}"),
     }
@@ -327,6 +332,8 @@ fn streams_sse_tokens_usage_and_sends_standard_request() {
         .send(UiCommand::Generate {
             req_id: 2,
             prompt: "Say hello".into(),
+            messages: None,
+            tools: None,
             sampling,
         })
         .unwrap();
@@ -390,6 +397,8 @@ fn plain_json_response_is_supported_as_a_fallback() {
         .send(UiCommand::Generate {
             req_id: 11,
             prompt: "Hi".into(),
+            messages: None,
+            tools: None,
             sampling: SamplingParams::default(),
         })
         .unwrap();
@@ -432,6 +441,8 @@ fn http_errors_are_reported_and_the_generation_slot_recovers() {
         .send(UiCommand::Generate {
             req_id: 21,
             prompt: "will fail".into(),
+            messages: None,
+            tools: None,
             sampling: SamplingParams::default(),
         })
         .unwrap();
@@ -452,6 +463,8 @@ fn http_errors_are_reported_and_the_generation_slot_recovers() {
         .send(UiCommand::Generate {
             req_id: 22,
             prompt: "second try".into(),
+            messages: None,
+            tools: None,
             sampling: SamplingParams::default(),
         })
         .unwrap();
@@ -490,6 +503,8 @@ fn cancel_mid_stream_ends_with_cancelled_stats_before_the_next_chunk() {
         .send(UiCommand::Generate {
             req_id: 31,
             prompt: "cancel me".into(),
+            messages: None,
+            tools: None,
             sampling,
         })
         .unwrap();
@@ -542,5 +557,116 @@ fn cancel_mid_stream_ends_with_cancelled_stats_before_the_next_chunk() {
     assert_eq!(stats.3, "cancelled");
 
     server.join().unwrap();
+    drop(driver);
+}
+
+#[test]
+fn structured_messages_preserve_system_user_assistant_roles() {
+    let body = sse_body(&[
+        json!({"choices":[{"delta":{"content":"ok"}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+    ]);
+    let (base_url, requests, server) = start_server(MockResponse::stream(body));
+    let mut driver = OpenAiDriver::new(OpenAiConfig::new(base_url, "chat-model")).unwrap();
+
+    probe_and_load(&mut driver, 40);
+    driver
+        .send(UiCommand::Generate {
+            req_id: 41,
+            prompt: "flattened prompt ignored by openai".into(),
+            messages: Some(vec![
+                ChatMessage::new("system", "You are terse."),
+                ChatMessage::new("user", "First"),
+                ChatMessage::new("assistant", "Reply"),
+                ChatMessage::new("user", "Second"),
+            ]),
+            tools: None,
+            sampling: SamplingParams::default(),
+        })
+        .unwrap();
+    let (text, _, stats) = collect_generation(&driver, 41);
+    assert_eq!(text, "ok");
+    assert_eq!(stats.stop_reason, "stop");
+
+    let captured = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+    let payload: Value = serde_json::from_str(&captured.body).unwrap();
+    assert_eq!(
+        payload["messages"],
+        json!([
+            {"role":"system","content":"You are terse."},
+            {"role":"user","content":"First"},
+            {"role":"assistant","content":"Reply"},
+            {"role":"user","content":"Second"}
+        ])
+    );
+    drop(driver);
+}
+
+#[test]
+fn streams_tool_calls_and_serializes_tool_result_turns() {
+    let body = sse_body(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"grep_files","arguments":"{\"pat"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"tern\":\"main\"}"}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let (base_url, requests, server) = start_server(MockResponse::stream(body));
+    let mut driver = OpenAiDriver::new(OpenAiConfig::new(base_url, "tool-model")).unwrap();
+
+    probe_and_load(&mut driver, 50);
+    driver
+        .send(UiCommand::Generate {
+            req_id: 51,
+            prompt: "ignored".into(),
+            messages: Some(vec![
+                ChatMessage::new("user", "find main"),
+                ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![ToolCall {
+                        id: "call_prev".into(),
+                        name: "list_files".into(),
+                        arguments: "{}".into(),
+                    }],
+                ),
+                ChatMessage::tool_result("call_prev", "list_files", "src/main.rs"),
+            ]),
+            tools: Some(vec![ToolDef {
+                name: "grep_files".into(),
+                description: "Search files".into(),
+                parameters: json!({"type":"object","properties":{"pattern":{"type":"string"}}}),
+            }]),
+            sampling: SamplingParams::default(),
+        })
+        .unwrap();
+
+    let mut got_calls = Vec::new();
+    let stop_reason = loop {
+        match recv_raw(&driver) {
+            WorkerEvent::ToolCalls { req_id: 51, calls } => got_calls = calls,
+            WorkerEvent::GenerationStats {
+                req_id: 51,
+                stop_reason,
+                ..
+            } => break stop_reason,
+            WorkerEvent::Error { code, message, .. } => {
+                panic!("unexpected error {code}: {message}")
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(stop_reason, "tool_calls");
+    assert_eq!(got_calls.len(), 1);
+    assert_eq!(got_calls[0].id, "call_abc");
+    assert_eq!(got_calls[0].name, "grep_files");
+    assert_eq!(got_calls[0].arguments, r#"{"pattern":"main"}"#);
+
+    let captured = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+    let payload: Value = serde_json::from_str(&captured.body).unwrap();
+    assert_eq!(payload["tool_choice"], "auto");
+    assert_eq!(payload["tools"][0]["function"]["name"], "grep_files");
+    assert_eq!(payload["messages"][1]["tool_calls"][0]["id"], "call_prev");
+    assert_eq!(payload["messages"][2]["role"], "tool");
+    assert_eq!(payload["messages"][2]["tool_call_id"], "call_prev");
     drop(driver);
 }

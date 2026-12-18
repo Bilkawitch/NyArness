@@ -1,0 +1,33 @@
+[package]
+name = "agent-tools"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Synchronous agent tools for NyArness: ripgrep FS tools, SKILL.md loader, OS-sandboxed shell/python, and MCP client"
+
+[dependencies]
+anyhow = "1.0.105"
+core-ipc = { version = "0.1.0", path = "../core-ipc" }
+crossbeam-channel = "0.5.17"
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
+ignore = "0.4.35"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+ureq = "3.6.0"
+yaml-rust2 = "0.13.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+libc = "0.2.191"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,18 +1,28 @@
 use crate::logs::LogBuffer;
 use anyhow::{Context, Result, anyhow};
 use core_ipc::{BackendDriver, UiCommand, WorkerEvent};
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// How long [`WorkerProcess`] waits for a graceful exit on drop before force-killing.
 const DROP_GRACE: Duration = Duration::from_millis(300);
+
+/// Hard cap on one protocol JSON line read from worker stdout (protects against runaway RAM
+/// if a misbehaving binary writes bytes without a newline).
+const MAX_PROTOCOL_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bounded command queue so a wedged worker cannot accumulate commands indefinitely.
+const COMMAND_QUEUE_CAPACITY: usize = 256;
+
+/// Bounded event queue so a fast worker cannot exhaust RAM while the UI is minimized/paused.
+const EVENT_QUEUE_CAPACITY: usize = 4096;
 
 /// Description of a sidecar worker executable.
 #[derive(Debug, Clone)]
@@ -70,22 +80,35 @@ impl WorkerSpec {
 /// A spawned JSON-lines sidecar with stdin writer, stdout reader, stderr log ring and
 /// parent-death protection (Windows Job Object / Linux `PR_SET_PDEATHSIG`).
 ///
-/// Dropping the value asks the worker to shut down, waits briefly and then kills it.
+/// Dropping the value asks the worker to shut down, waits briefly and then kills it on a
+/// background reaper thread so dropping on the UI thread does not stall rendering.
 pub struct WorkerProcess {
     id: String,
-    child: Child,
     pid: u32,
-    cmd_tx: Sender<UiCommand>,
-    events: Receiver<WorkerEvent>,
     logs: LogBuffer,
+    events: Receiver<WorkerEvent>,
     closing: Arc<AtomicBool>,
+    child: Option<Child>,
+    cmd_tx: Option<Sender<UiCommand>>,
+    writer: Option<JoinHandle<()>>,
+    reader: Option<JoinHandle<()>>,
+    stderr: Option<JoinHandle<()>>,
     #[cfg(windows)]
-    _job: std::os::windows::io::OwnedHandle,
+    job: Option<std::os::windows::io::OwnedHandle>,
 }
 
 impl WorkerProcess {
     /// Spawns the worker and starts its three background threads. The worker is expected
     /// to speak JSON Lines on stdout and keep all native logs on stderr.
+    ///
+    /// # Platform warnings
+    /// - **Linux (`PR_SET_PDEATHSIG`):** the kernel delivers `SIGTERM` when the **calling
+    ///   thread** exits, not only when the whole process exits. Always call `spawn` from
+    ///   the main thread or a long-lived orchestrator thread — never from a short-lived
+    ///   background thread, or the worker will be terminated as soon as that thread returns.
+    /// - **Windows (Job Object):** nested Job Objects work on standard Windows 10/11, but
+    ///   older or restricted parent job configurations can reject `AssignProcessToJobObject`,
+    ///   in which case `spawn` returns an error rather than running without zombie protection.
     pub fn spawn(spec: WorkerSpec) -> Result<Self> {
         let id = spec.id.clone();
         let mut command = Command::new(&spec.program);
@@ -143,8 +166,8 @@ impl WorkerProcess {
         let stdout = child.stdout.take().expect("piped worker stdout must exist");
         let stderr = child.stderr.take().expect("piped worker stderr must exist");
 
-        let (cmd_tx, cmd_rx) = unbounded::<UiCommand>();
-        let (ev_tx, ev_rx) = unbounded::<WorkerEvent>();
+        let (cmd_tx, cmd_rx) = bounded::<UiCommand>(COMMAND_QUEUE_CAPACITY);
+        let (ev_tx, ev_rx) = bounded::<WorkerEvent>(EVENT_QUEUE_CAPACITY);
         let logs = LogBuffer::new(spec.log_capacity);
         let closing = Arc::new(AtomicBool::new(false));
 
@@ -153,7 +176,7 @@ impl WorkerProcess {
         let writer_closing = Arc::clone(&closing);
         let writer_events = ev_tx.clone();
         let writer_id = id.clone();
-        let _writer = thread::Builder::new()
+        let writer = thread::Builder::new()
             .name(format!("{id}-stdin"))
             .spawn(move || {
                 let mut stdin = stdin;
@@ -193,16 +216,32 @@ impl WorkerProcess {
         let reader_events = ev_tx.clone();
         let reader_logs = logs.clone();
         let reader_id = id.clone();
-        let _reader = thread::Builder::new()
+        let reader = thread::Builder::new()
             .name(format!("{id}-stdout"))
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 let mut buf = Vec::new();
                 loop {
-                    buf.clear();
-                    match reader.read_until(b'\n', &mut buf) {
-                        Ok(0) => break,
-                        Ok(_) => {}
+                    match read_line_limited(&mut reader, &mut buf, MAX_PROTOCOL_LINE_BYTES) {
+                        Ok(ReadLine::Eof) => break,
+                        Ok(ReadLine::TooLong) => {
+                            let message = format!(
+                                "worker `{reader_id}` stdout line exceeded {MAX_PROTOCOL_LINE_BYTES} bytes"
+                            );
+                            reader_logs.push("host", message.clone());
+                            if reader_events
+                                .send(WorkerEvent::Error {
+                                    req_id: None,
+                                    code: "bad_worker_output".into(),
+                                    message,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        Ok(ReadLine::Line) => {}
                         Err(err) => {
                             if !reader_closing.load(Ordering::Relaxed) {
                                 let message =
@@ -222,11 +261,16 @@ impl WorkerProcess {
                             "worker `{reader_id}` wrote non-UTF-8 bytes to protocol stdout"
                         );
                         reader_logs.push("host", message.clone());
-                        let _ = reader_events.send(WorkerEvent::Error {
-                            req_id: None,
-                            code: "bad_worker_output".into(),
-                            message,
-                        });
+                        if reader_events
+                            .send(WorkerEvent::Error {
+                                req_id: None,
+                                code: "bad_worker_output".into(),
+                                message,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                         continue;
                     };
                     let line = line.trim();
@@ -246,11 +290,16 @@ impl WorkerProcess {
                                  ({err}): {preview}"
                             );
                             reader_logs.push("host", message.clone());
-                            let _ = reader_events.send(WorkerEvent::Error {
-                                req_id: None,
-                                code: "bad_worker_output".into(),
-                                message,
-                            });
+                            if reader_events
+                                .send(WorkerEvent::Error {
+                                    req_id: None,
+                                    code: "bad_worker_output".into(),
+                                    message,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
@@ -271,7 +320,7 @@ impl WorkerProcess {
         // stderr: native logs and crash traces go into the bounded ring, never stdout.
         let stderr_logs = logs.clone();
         let stderr_id = id.clone();
-        let _stderr = thread::Builder::new()
+        let stderr_handle = thread::Builder::new()
             .name(format!("{id}-stderr"))
             .spawn(move || {
                 let reader = BufReader::new(stderr);
@@ -300,14 +349,17 @@ impl WorkerProcess {
 
         Ok(Self {
             id,
-            child,
             pid,
-            cmd_tx,
-            events: ev_rx,
             logs,
+            events: ev_rx,
             closing,
+            child: Some(child),
+            cmd_tx: Some(cmd_tx),
+            writer: Some(writer),
+            reader: Some(reader),
+            stderr: Some(stderr_handle),
             #[cfg(windows)]
-            _job: job,
+            job: Some(job),
         })
     }
 
@@ -328,16 +380,19 @@ impl WorkerProcess {
     /// Forcefully terminate the worker. Safe to call if it already exited.
     pub fn kill(&mut self) -> Result<()> {
         self.closing.store(true, Ordering::Relaxed);
-        if self.child.try_wait()?.is_some() {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(());
+        };
+        if child.try_wait()?.is_some() {
             return Ok(());
         }
-        match self.child.kill() {
+        match child.kill() {
             Ok(()) => {
-                let _ = self.child.wait();
+                let _ = child.wait();
                 Ok(())
             }
             Err(err) => {
-                if self.child.try_wait().ok().flatten().is_some() {
+                if child.try_wait().ok().flatten().is_some() {
                     Ok(())
                 } else {
                     Err(err).with_context(|| format!("failed to kill worker `{}`", self.id))
@@ -353,12 +408,25 @@ impl BackendDriver for WorkerProcess {
     }
 
     fn send(&mut self, cmd: UiCommand) -> Result<()> {
+        cmd.validate()
+            .map_err(|msg| anyhow!("invalid command for worker `{}`: {msg}", self.id))?;
         if matches!(cmd, UiCommand::Shutdown) {
             self.closing.store(true, Ordering::Relaxed);
         }
-        self.cmd_tx
-            .send(cmd)
-            .map_err(|_| anyhow!("worker `{}` command channel is closed", self.id))
+        let tx = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| anyhow!("worker `{}` command channel is closed", self.id))?;
+        match tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(anyhow!(
+                "worker `{}` command queue is full ({COMMAND_QUEUE_CAPACITY})",
+                self.id
+            )),
+            Err(TrySendError::Disconnected(_)) => {
+                Err(anyhow!("worker `{}` command channel is closed", self.id))
+            }
+        }
     }
 
     fn events(&self) -> &Receiver<WorkerEvent> {
@@ -370,27 +438,141 @@ impl BackendDriver for WorkerProcess {
     }
 }
 
-impl Drop for WorkerProcess {
-    fn drop(&mut self) {
-        self.closing.store(true, Ordering::Relaxed);
-        if self.child.try_wait().ok().flatten().is_some() {
-            return;
-        }
-
+fn reap_worker(
+    mut child: Child,
+    cmd_tx: Option<Sender<UiCommand>>,
+    writer: Option<JoinHandle<()>>,
+    reader: Option<JoinHandle<()>>,
+    stderr: Option<JoinHandle<()>>,
+    #[cfg(windows)] _job: Option<std::os::windows::io::OwnedHandle>,
+) {
+    if child.try_wait().ok().flatten().is_none() {
         // Give the worker a short chance to unload VRAM gracefully, then kill it.
-        let _ = self.cmd_tx.send(UiCommand::Shutdown);
+        if let Some(tx) = &cmd_tx {
+            let _ = tx.try_send(UiCommand::Shutdown);
+        }
         let deadline = Instant::now() + DROP_GRACE;
         loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
+            match child.try_wait() {
+                Ok(Some(_)) => break,
                 Ok(None) if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(10));
                 }
-                _ => break,
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    }
+    // Closing `cmd_tx` lets the stdin writer exit cleanly; reader/stderr observe pipe EOF.
+    drop(cmd_tx);
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    if let Some(handle) = reader {
+        let _ = handle.join();
+    }
+    if let Some(handle) = stderr {
+        let _ = handle.join();
+    }
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let cmd_tx = self.cmd_tx.take();
+        let writer = self.writer.take();
+        let reader = self.reader.take();
+        let stderr = self.stderr.take();
+        #[cfg(windows)]
+        let job = self.job.take();
+
+        // Reap off the caller's thread so dropping a hung worker on the UI thread never
+        // freezes rendering for DROP_GRACE. If spawning the reaper thread fails, the closure
+        // is dropped immediately, closing `cmd_tx` and the Windows Job Object (`KILL_ON_JOB_CLOSE`).
+        let _ = thread::Builder::new()
+            .name(format!("{}-reap", self.id))
+            .spawn(move || {
+                reap_worker(
+                    child,
+                    cmd_tx,
+                    writer,
+                    reader,
+                    stderr,
+                    #[cfg(windows)]
+                    job,
+                );
+            });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadLine {
+    Eof,
+    Line,
+    TooLong,
+}
+
+/// Reads bytes up to `\n` into `buf` without exceeding `max_bytes`.
+/// When a line exceeds `max_bytes`, the remainder of that line is discarded without
+/// buffering so the reader stays bounded and aligned on the next line.
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<ReadLine> {
+    buf.clear();
+    let mut too_long = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok([]) => {
+                return Ok(if too_long {
+                    ReadLine::TooLong
+                } else if buf.is_empty() {
+                    ReadLine::Eof
+                } else {
+                    ReadLine::Line
+                });
+            }
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..=pos];
+            if !too_long {
+                if buf.len().saturating_add(chunk.len()) <= max_bytes {
+                    buf.extend_from_slice(chunk);
+                } else {
+                    too_long = true;
+                    buf.clear();
+                }
+            }
+            let consumed = pos + 1;
+            reader.consume(consumed);
+            return Ok(if too_long {
+                ReadLine::TooLong
+            } else {
+                ReadLine::Line
+            });
+        }
+
+        let len = available.len();
+        if !too_long {
+            if buf.len().saturating_add(len) <= max_bytes {
+                buf.extend_from_slice(available);
+            } else {
+                too_long = true;
+                buf.clear();
+            }
+        }
+        reader.consume(len);
     }
 }
 
@@ -468,7 +650,45 @@ fn attach_to_kill_on_close_job(child: &Child) -> Result<std::os::windows::io::Ow
 
     // SAFETY: both handles are valid; the job handle is owned by `job`.
     unsafe { AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle())) }
-        .context("AssignProcessToJobObject failed")?;
+        .context(
+            "AssignProcessToJobObject failed (nested job objects may be restricted in this environment)",
+        )?;
 
     Ok(job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_line_limited_caps_oversized_lines_and_resumes_on_next_line() {
+        let data = b"ok\nthis line is way too long for the cap\nnext";
+        let mut reader = BufReader::with_capacity(4, Cursor::new(data.as_slice()));
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_line_limited(&mut reader, &mut buf, 10).unwrap(),
+            ReadLine::Line
+        );
+        assert_eq!(buf, b"ok\n");
+
+        assert_eq!(
+            read_line_limited(&mut reader, &mut buf, 10).unwrap(),
+            ReadLine::TooLong
+        );
+        assert!(buf.is_empty());
+
+        assert_eq!(
+            read_line_limited(&mut reader, &mut buf, 10).unwrap(),
+            ReadLine::Line
+        );
+        assert_eq!(buf, b"next");
+
+        assert_eq!(
+            read_line_limited(&mut reader, &mut buf, 10).unwrap(),
+            ReadLine::Eof
+        );
+    }
 }

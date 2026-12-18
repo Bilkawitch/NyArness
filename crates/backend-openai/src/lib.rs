@@ -16,7 +16,10 @@
 //!   an approximation, not a tokenizer count.
 
 use anyhow::{Context, Result};
-use core_ipc::{ActualPlacement, BackendDriver, SamplingParams, UiCommand, WorkerEvent};
+use core_ipc::{
+    ActualPlacement, BackendDriver, ChatMessage, SamplingParams, ToolCall, ToolDef, UiCommand,
+    WorkerEvent,
+};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -122,6 +125,8 @@ impl BackendDriver for OpenAiDriver {
     }
 
     fn send(&mut self, cmd: UiCommand) -> Result<()> {
+        cmd.validate()
+            .map_err(|msg| anyhow::anyhow!("invalid command for openai driver: {msg}"))?;
         self.cmd_tx
             .send(cmd)
             .map_err(|_| anyhow::anyhow!("openai driver control channel is closed"))
@@ -188,6 +193,7 @@ fn control_loop(
                     devices: Vec::new(),
                     supports_tensor_override: false,
                     supports_kv_quant: false,
+                    supports_tools: true,
                 },
             ),
             UiCommand::LoadModel { req_id, cfg: _ } => {
@@ -210,6 +216,8 @@ fn control_loop(
             UiCommand::Generate {
                 req_id,
                 prompt,
+                messages,
+                tools,
                 sampling,
             } => {
                 if !loaded {
@@ -247,6 +255,8 @@ fn control_loop(
                             req_id,
                             thread_config,
                             prompt,
+                            messages,
+                            tools,
                             sampling,
                             &thread_events,
                             &thread_slot,
@@ -274,16 +284,28 @@ fn control_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_generation(
     req_id: u64,
     config: OpenAiConfig,
     prompt: String,
+    messages: Option<Vec<ChatMessage>>,
+    tools: Option<Vec<ToolDef>>,
     sampling: SamplingParams,
     events: &Sender<WorkerEvent>,
     slot: &GenerationSlot,
     cancel: Arc<AtomicBool>,
 ) {
-    let end = request_generation(req_id, &config, &prompt, &sampling, events, &cancel);
+    let end = request_generation(
+        req_id,
+        &config,
+        &prompt,
+        messages.as_deref(),
+        tools.as_deref(),
+        &sampling,
+        events,
+        &cancel,
+    );
     // Clear before emitting the final event, so an immediate follow-up Generate is accepted.
     clear_slot(slot, req_id);
     match end {
@@ -359,13 +381,72 @@ fn build_agent(config: &OpenAiConfig) -> ureq::Agent {
     built.into()
 }
 
-fn build_payload(model: &str, prompt: &str, sampling: &SamplingParams) -> String {
+fn wire_message_to_json(msg: &ChatMessage) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("role".into(), json!(msg.role));
+    obj.insert("content".into(), json!(msg.content));
+    if let Some(calls) = &msg.tool_calls
+        && !calls.is_empty()
+    {
+        let arr: Vec<Value> = calls
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "type": "function",
+                    "function": {
+                        "name": c.name,
+                        "arguments": c.arguments,
+                    }
+                })
+            })
+            .collect();
+        obj.insert("tool_calls".into(), Value::Array(arr));
+    }
+    if let Some(id) = &msg.tool_call_id {
+        obj.insert("tool_call_id".into(), json!(id));
+    }
+    if let Some(name) = &msg.name {
+        obj.insert("name".into(), json!(name));
+    }
+    Value::Object(obj)
+}
+
+fn build_payload(
+    model: &str,
+    prompt: &str,
+    messages: Option<&[ChatMessage]>,
+    tools: Option<&[ToolDef]>,
+    sampling: &SamplingParams,
+) -> String {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(model));
-    body.insert(
-        "messages".into(),
-        json!([{ "role": "user", "content": prompt }]),
-    );
+    let wire_messages = match messages {
+        Some(list) if !list.is_empty() => {
+            Value::Array(list.iter().map(wire_message_to_json).collect())
+        }
+        _ => json!([{ "role": "user", "content": prompt }]),
+    };
+    body.insert("messages".into(), wire_messages);
+    if let Some(tools) = tools
+        && !tools.is_empty()
+    {
+        let arr: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }
+                })
+            })
+            .collect();
+        body.insert("tools".into(), Value::Array(arr));
+        body.insert("tool_choice".into(), json!("auto"));
+    }
     body.insert("stream".into(), json!(true));
     body.insert("max_tokens".into(), json!(sampling.max_tokens));
     body.insert("temperature".into(), json!(sampling.temperature));
@@ -376,13 +457,24 @@ fn build_payload(model: &str, prompt: &str, sampling: &SamplingParams) -> String
     if !sampling.stop.is_empty() {
         body.insert("stop".into(), json!(sampling.stop));
     }
+    if let Some(effort) = sampling
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        body.insert("reasoning_effort".into(), json!(effort));
+    }
     Value::Object(body).to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_generation(
     req_id: u64,
     config: &OpenAiConfig,
     prompt: &str,
+    messages: Option<&[ChatMessage]>,
+    tools: Option<&[ToolDef]>,
     sampling: &SamplingParams,
     events: &Sender<WorkerEvent>,
     cancel: &AtomicBool,
@@ -392,7 +484,7 @@ fn request_generation(
     }
 
     let endpoint = config.endpoint();
-    let payload = build_payload(&config.model, prompt, sampling);
+    let payload = build_payload(&config.model, prompt, messages, tools, sampling);
     let agent = build_agent(config);
     let mut request = agent
         .post(&endpoint)
@@ -474,9 +566,33 @@ struct Usage {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct WireToolCallDelta {
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<WireToolFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct WireToolFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct Delta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<WireToolCallDelta>>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -518,6 +634,12 @@ struct CompletionChoice {
 struct CompletionMessage {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<WireToolCallDelta>>,
 }
 
 fn consume_sse(
@@ -535,6 +657,7 @@ fn consume_sse(
     let mut done = false;
     let mut cancelled = false;
     let mut first_token_at: Option<Instant> = None;
+    let mut tool_calls_acc: Vec<ToolCall> = Vec::new();
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -603,6 +726,51 @@ fn consume_sse(
             if let Some(reason) = choice.finish_reason.filter(|reason| !reason.is_empty()) {
                 finish_reason = Some(reason);
             }
+            if let Some(reasoning) = choice
+                .delta
+                .reasoning_content
+                .or(choice.delta.reasoning)
+                .filter(|text| !text.is_empty())
+            {
+                if first_token_at.is_none() {
+                    first_token_at = Some(Instant::now());
+                }
+                chunks = chunks.saturating_add(1);
+                emit(
+                    events,
+                    &WorkerEvent::ReasoningToken {
+                        req_id,
+                        text: reasoning,
+                    },
+                );
+            }
+            if let Some(deltas) = choice.delta.tool_calls {
+                for delta in deltas {
+                    let idx = delta.index.unwrap_or(tool_calls_acc.len());
+                    while tool_calls_acc.len() <= idx {
+                        tool_calls_acc.push(ToolCall {
+                            id: String::new(),
+                            name: String::new(),
+                            arguments: String::new(),
+                        });
+                    }
+                    let slot = &mut tool_calls_acc[idx];
+                    if let Some(id) = delta.id.filter(|s| !s.is_empty()) {
+                        slot.id = id;
+                    }
+                    if let Some(func) = delta.function {
+                        if let Some(name) = func.name.filter(|s| !s.is_empty()) {
+                            slot.name.push_str(&name);
+                        }
+                        if let Some(args) = func.arguments {
+                            slot.arguments.push_str(&args);
+                        }
+                    }
+                }
+                if first_token_at.is_none() {
+                    first_token_at = Some(Instant::now());
+                }
+            }
             if let Some(text) = choice.delta.content.filter(|text| !text.is_empty()) {
                 if first_token_at.is_none() {
                     first_token_at = Some(Instant::now());
@@ -611,6 +779,21 @@ fn consume_sse(
                 emit(events, &WorkerEvent::Token { req_id, text });
             }
         }
+    }
+
+    if !cancelled && !tool_calls_acc.is_empty() {
+        for (i, call) in tool_calls_acc.iter_mut().enumerate() {
+            if call.id.is_empty() {
+                call.id = format!("call_{req_id}_{i}");
+            }
+        }
+        emit(
+            events,
+            &WorkerEvent::ToolCalls {
+                req_id,
+                calls: tool_calls_acc,
+            },
+        );
     }
 
     let elapsed = started.elapsed();
@@ -682,18 +865,65 @@ fn consume_json(
         return GenerationEnd::error("invalid_response", "response contained no choices");
     };
 
-    let content = choice
-        .message
-        .and_then(|message| message.content)
-        .unwrap_or_default();
+    let (reasoning, content, raw_tool_calls) = match choice.message {
+        Some(message) => (
+            message
+                .reasoning_content
+                .or(message.reasoning)
+                .unwrap_or_default(),
+            message.content.unwrap_or_default(),
+            message.tool_calls,
+        ),
+        None => (String::new(), String::new(), None),
+    };
     let mut emitted = 0u32;
+    if !reasoning.is_empty() {
+        emitted = emitted.saturating_add(1);
+        emit(
+            events,
+            &WorkerEvent::ReasoningToken {
+                req_id,
+                text: reasoning,
+            },
+        );
+    }
     if !content.is_empty() {
-        emitted = 1;
+        emitted = emitted.saturating_add(1);
         emit(
             events,
             &WorkerEvent::Token {
                 req_id,
                 text: content,
+            },
+        );
+    }
+    if let Some(calls) = raw_tool_calls
+        && !calls.is_empty()
+    {
+        let parsed: Vec<ToolCall> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| ToolCall {
+                id: c
+                    .id
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("call_{req_id}_{i}")),
+                name: c
+                    .function
+                    .as_ref()
+                    .and_then(|f| f.name.clone())
+                    .unwrap_or_default(),
+                arguments: c
+                    .function
+                    .and_then(|f| f.arguments)
+                    .unwrap_or_else(|| "{}".into()),
+            })
+            .collect();
+        emit(
+            events,
+            &WorkerEvent::ToolCalls {
+                req_id,
+                calls: parsed,
             },
         );
     }
@@ -755,7 +985,7 @@ mod tests {
             ..SamplingParams::default()
         };
         let payload: Value =
-            serde_json::from_str(&build_payload("my-model", "hi", &sampling)).unwrap();
+            serde_json::from_str(&build_payload("my-model", "hi", None, None, &sampling)).unwrap();
         assert_eq!(payload["model"], "my-model");
         assert_eq!(payload["stream"], true);
         assert_eq!(payload["messages"][0]["role"], "user");
@@ -767,13 +997,39 @@ mod tests {
             assert!(payload.get(omitted).is_none(), "{omitted} must not be sent");
         }
 
-        let payload: Value =
-            serde_json::from_str(&build_payload("m", "p", &SamplingParams::default())).unwrap();
+        let payload: Value = serde_json::from_str(&build_payload(
+            "m",
+            "p",
+            None,
+            None,
+            &SamplingParams::default(),
+        ))
+        .unwrap();
         assert!(
             payload.get("seed").is_none(),
             "absent seed must be omitted, not null"
         );
         assert!(payload.get("stop").is_none(), "empty stop must be omitted");
+
+        let structured = vec![
+            ChatMessage::new("system", "Answer concisely."),
+            ChatMessage::new("user", "Hello"),
+            ChatMessage::new("assistant", "Hi!"),
+            ChatMessage::new("user", "Status?"),
+        ];
+        let payload: Value = serde_json::from_str(&build_payload(
+            "m",
+            "ignored fallback",
+            Some(&structured),
+            None,
+            &SamplingParams::default(),
+        ))
+        .unwrap();
+        assert_eq!(payload["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(payload["messages"][0]["role"], "system");
+        assert_eq!(payload["messages"][0]["content"], "Answer concisely.");
+        assert_eq!(payload["messages"][3]["role"], "user");
+        assert_eq!(payload["messages"][3]["content"], "Status?");
     }
 
     #[test]

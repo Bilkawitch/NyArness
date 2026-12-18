@@ -8,6 +8,7 @@ members = [
     "crates/worker-host",
     "crates/worker-mock",
     "crates/backend-openai",
+    "crates/agent-tools",
     "crates/app-gui",
 ]
 exclude = [

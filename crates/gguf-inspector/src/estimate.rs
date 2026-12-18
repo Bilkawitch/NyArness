@@ -76,9 +76,28 @@ impl LayerBytes {
     }
 }
 
-/// Sum estimated tensor bytes per `blk.i` (length = `summary.block_count`).
+/// Sum estimated tensor bytes per `blk.i`.
+///
+/// Uses `summary.block_count` when present; if metadata omitted `block_count` (0), infers
+/// the length from the highest `blk.i.*` tensor index so layers are not silently dropped.
 pub fn layer_breakdown(summary: &GgufSummary) -> Vec<LayerBytes> {
-    let mut layers = vec![LayerBytes::default(); summary.block_count as usize];
+    let block_len = if summary.block_count > 0 {
+        summary.block_count as usize
+    } else {
+        summary
+            .tensors
+            .iter()
+            .filter_map(|tensor| match classify_tensor(&tensor.name) {
+                TensorGroup::LayerAttn { i }
+                | TensorGroup::LayerFfn { i }
+                | TensorGroup::LayerMoeExps { i }
+                | TensorGroup::LayerOther { i } => Some(i as usize + 1),
+                TensorGroup::Embed | TensorGroup::Output | TensorGroup::Misc => None,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let mut layers = vec![LayerBytes::default(); block_len];
     for tensor in &summary.tensors {
         let (i, add): (u32, fn(&mut LayerBytes, u64)) = match classify_tensor(&tensor.name) {
             TensorGroup::LayerAttn { i } => (i, |l, b| l.attn = l.attn.saturating_add(b)),
@@ -132,40 +151,111 @@ pub fn kv_bytes_per_elem(kv_type: &str) -> f64 {
     }
 }
 
-fn effective_ctx(summary: &GgufSummary, n_ctx: u32) -> u64 {
-    match summary.sliding_window {
-        Some(sw) if sw > 0 => n_ctx.min(sw) as u64,
-        _ => n_ctx as u64,
-    }
+/// Conservative lower/upper bounds for total KV cache bytes.
+///
+/// Without a per-layer sliding-window mask, `min_bytes` assumes SWA applies to every
+/// layer while `max_bytes` assumes full `n_ctx` (used as the safe default estimate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvEstimateRange {
+    pub min_bytes: u64,
+    pub max_bytes: u64,
 }
 
-/// Estimated KV cache bytes for one layer, assuming uniform attention layers.
-pub fn estimate_kv_per_layer(summary: &GgufSummary, n_ctx: u32, kv_k: &str, kv_v: &str) -> u64 {
-    let ctx = effective_ctx(summary, n_ctx) as f64;
-    let kv_heads = summary.head_count_kv as f64;
-    let k_bytes = ctx * kv_heads * summary.key_dim as f64 * kv_bytes_per_elem(kv_k);
-    let v_bytes = ctx * kv_heads * summary.value_dim as f64 * kv_bytes_per_elem(kv_v);
+fn kv_bytes_for_heads(
+    ctx: u32,
+    kv_heads: u32,
+    key_dim: u32,
+    value_dim: u32,
+    kv_k: &str,
+    kv_v: &str,
+) -> u64 {
+    let ctx = ctx as f64;
+    let kv_heads = kv_heads as f64;
+    let k_bytes = ctx * kv_heads * key_dim as f64 * kv_bytes_per_elem(kv_k);
+    let v_bytes = ctx * kv_heads * value_dim as f64 * kv_bytes_per_elem(kv_v);
     (k_bytes + v_bytes).ceil() as u64
 }
 
-/// Estimated KV cache bytes for all `block_count` layers.
+fn sum_kv_bytes(summary: &GgufSummary, ctx: u32, kv_k: &str, kv_v: &str) -> u64 {
+    let mut total = 0u64;
+    for i in 0..summary.block_count as usize {
+        let kv_heads = summary
+            .head_count_kv_per_layer
+            .as_deref()
+            .and_then(|per_layer| per_layer.get(i).copied())
+            .unwrap_or(summary.head_count_kv);
+        total = total.saturating_add(kv_bytes_for_heads(
+            ctx,
+            kv_heads,
+            summary.key_dim,
+            summary.value_dim,
+            kv_k,
+            kv_v,
+        ));
+    }
+    total
+}
+
+/// Conservative KV cache bytes for one uniform/worst-case layer at full `n_ctx`.
+///
+/// Does not clamp to `sliding_window`: hybrid architectures mix local and global layers,
+/// so clamping globally could underestimate memory and cause OOM.
+pub fn estimate_kv_per_layer(summary: &GgufSummary, n_ctx: u32, kv_k: &str, kv_v: &str) -> u64 {
+    kv_bytes_for_heads(
+        n_ctx,
+        summary.head_count_kv,
+        summary.key_dim,
+        summary.value_dim,
+        kv_k,
+        kv_v,
+    )
+}
+
+/// Conservative total KV cache bytes across all `block_count` layers.
+///
+/// Uses `head_count_kv_per_layer` when available (summing exact per-layer KV heads) and
+/// full `n_ctx` when sliding-window masks are unknown.
 pub fn estimate_kv_total(summary: &GgufSummary, n_ctx: u32, kv_k: &str, kv_v: &str) -> u64 {
-    estimate_kv_per_layer(summary, n_ctx, kv_k, kv_v).saturating_mul(summary.block_count as u64)
+    sum_kv_bytes(summary, n_ctx, kv_k, kv_v)
+}
+
+/// Returns `(min_bytes, max_bytes)` for total KV cache size.
+///
+/// When `sliding_window` is smaller than `n_ctx`, `min_bytes` reflects every layer using
+/// SWA while `max_bytes` reflects full `n_ctx` across all layers.
+pub fn estimate_kv_range(
+    summary: &GgufSummary,
+    n_ctx: u32,
+    kv_k: &str,
+    kv_v: &str,
+) -> KvEstimateRange {
+    let max_bytes = sum_kv_bytes(summary, n_ctx, kv_k, kv_v);
+    let min_bytes = match summary.sliding_window {
+        Some(sw) if sw > 0 && sw < n_ctx => sum_kv_bytes(summary, sw, kv_k, kv_v),
+        _ => max_bytes,
+    };
+    KvEstimateRange {
+        min_bytes,
+        max_bytes,
+    }
 }
 
 /// Returns why the KV formula is only approximate for this model, or `None` when the
 /// standard per-layer formula applies. UI should show this reason next to the estimate.
 pub fn kv_estimate_caveat(summary: &GgufSummary) -> Option<&'static str> {
     if let Some(values) = &summary.head_count_kv_per_layer
-        && values.iter().any(|&v| v != values[0])
+        && let Some(&first) = values.first()
+        && values.iter().any(|&v| v != first)
     {
-        return Some("per-layer head_count_kv differs between layers");
+        return Some("per-layer head_count_kv differs between layers (total sums per layer)");
     }
     if summary.head_count_kv == 0 || summary.key_dim == 0 || summary.value_dim == 0 {
         return Some("missing attention dimensions");
     }
     if summary.sliding_window.is_some() {
-        return Some("sliding-window attention may apply to only some layers");
+        return Some(
+            "sliding-window attention may apply to only some layers (estimate uses full n_ctx upper bound)",
+        );
     }
     if summary.metadata.keys().any(|k| k.contains(".ssm.")) {
         return Some("recurrent/SSM model: KV formula does not model state memory");
