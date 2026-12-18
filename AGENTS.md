@@ -12,8 +12,11 @@ Tauri и тяжёлого async-рантайма в UI. `llm-deck` в ранне
 
 - Готовы: `core-ipc`, `gguf-inspector`, `hw-telemetry`, `storage-sqlite`, `worker-host`,
   `worker-mock`, `backend-openai`, `docs/protocol.md`.
-- `crates/app-gui` — минимальная заглушка (бинарник `nyarness`). eframe/egui подключается
-  после прихода GUI-плана; до этого не добавлять GUI-зависимости в workspace.
+- `crates/app-gui` — прототип GUI на eframe/egui 0.38 (бинарник `nyarness`, кастомный
+  Windows 98 chrome). Мок-контент (демо-чаты, модели, scripted-ответы/телеметрия) живёт
+  только в `src/demo.rs` и компилируется не-default feature `demo`; обычная сборка стартует
+  с пустым состоянием и не содержит этих строк. Реальные `gguf-inspector`, `hw-telemetry`,
+  `storage-sqlite` и `worker-host` к панелям ещё не подключены.
 - `crates/worker-llama` и `crates/worker-prism` — зарезервированные каталоги с README,
   исключены из `workspace.members`. Не добавлять их в дефолтную сборку, пока C++/
   CUDA/Vulkan/ROCm-тулчейн не станет воспроизводимым в CI.
@@ -29,7 +32,7 @@ Tauri и тяжёлого async-рантайма в UI. `llm-deck` в ранне
 | `crates/worker-host` | Спавн сайдкаров, JSON-lines пайпы, `LogBuffer`, защита от зомби. |
 | `crates/worker-mock` | Полный по протоколу фейковый воркер для UI без GPU/моделей. |
 | `crates/backend-openai` | Синхронный HTTP-драйвер OpenAI-совместимых chat completions. |
-| `crates/app-gui` | Заглушка GUI; будущий eframe/egui-клиент. |
+| `crates/app-gui` | eframe/egui-клиент в стиле Windows 98: сайдбар «Чаты / Модели», ветвящийся чат, панель памяти, стек слоёв, графики gen/prefill, калибровки. Demo-пресет — только под feature `demo`. |
 | `crates/worker-llama`, `crates/worker-prism` | Зарезервированные адаптеры вне workspace. |
 | `docs/protocol.md` | Формат провода, порядок событий, коды ошибок, особенности бэкендов. |
 
@@ -44,12 +47,15 @@ cargo run -p gguf-inspector -- path\to\model.gguf --n-ctx 8192 --kv-k q8_0 --kv-
 cargo run -p gguf-inspector -- path\to\model.gguf --json
 cargo run -p hw-telemetry --example dump
 '{"type":"probe"}' | cargo run -q -p worker-mock
-cargo run -p app-gui
+cargo run -p app-gui                    # чистая сборка без мок-контента
+cargo run -p app-gui --features demo    # автономный demo-пресет (мок-данные)
 ```
 
-Первая сборка `storage-sqlite`/`backend-openai` компилирует bundled SQLite и TLS-провайдер
-`ureq`, поэтому занимает заметно дольше последующих. Clippy обязателен к чистому выводу
-для всех таргетов, включая тесты.
+Первая сборка `storage-sqlite`/`backend-openai`/`app-gui` компилирует bundled SQLite,
+TLS-провайдер `ureq` и egui/glow, поэтому занимает заметно дольше последующих. Clippy
+обязателен к чистому выводу для всех таргетов, включая тесты. GUI проверяется в обоих
+режимах: `cargo test -p app-gui`, `cargo test -p app-gui --features demo` и
+`cargo clippy -p app-gui --all-targets --features demo -- -D warnings`.
 
 ## Инварианты (не нарушать)
 
@@ -90,13 +96,23 @@ cargo run -p app-gui
    опционально `seed`, `stop`); `top_k`/`min_p`/`repeat_penalty` не отправляются.
    `Capabilities` отражает реальные возможности (`supports_tensor_override: false`, если
    `-ot` не поддерживается).
-8. **GUI — только нативное и экономное.** Когда придёт GUI-план: eframe/egui (плюс
-   `egui_commonmark`, `egui_plot`, `minijinja` по плану), без браузерных движков.
-   Никаких бесконечных `request_repaint()`: перерисовка по событиям/токенам/телеметрии
-   (`request_repaint_after` в простое). Опрос телеметрии — в фоновом потоке, не в
-   UI-потоке (350–500 мс при активности, 1–2 с в простое). Тяжёлые вычисления и
-   блокирующий HTTP — не в UI-потоке. Смена бэкенда — через `BackendDriver`, без
-   перезапуска UI и потери черновиков.
+8. **GUI — только нативное, экономное и без мок-контента в обычной сборке.** `app-gui`
+   использует eframe/egui с renderer `glow` (default-features выключены, wgpu не
+   подключается), без браузерных движков. Заготовленные чаты, ответы, модели, логи и
+   scripted-телеметрия допустимы только в `crates/app-gui/src/demo.rs` под не-default
+   feature `demo`; в обычной сборке никаких «случайно» захардкоженных реплик, демо-чатов
+   и фейковой телеметрии в UI-пути. Demo-функции заменяются реальными источниками
+   (`gguf-inspector`, `hw-telemetry`, `storage-sqlite`, `worker-host`), а не тащатся в
+   прод-путь. Держать Win98 chrome (`window_chrome.rs`, `win98.rs`) и структуру из
+   референса: сайдбар с вкладками «Чаты / Модели (.gguf)», карточки сообщений с ветками
+   и статистикой, правая панель «ПАМЯТЬ» (План/Факт/Сверка), «Размещение и контекст»,
+   стек слоёв `Embed · blk.0..N · Output` (GPU — зелёный, CPU — синий, KV — янтарный,
+   ЛКМ двигает границу слоёв, ПКМ по MoE-слою переключает `-ot` экспертов на CPU),
+   «ТЕЛЕМЕТРИЯ» с графиками `gen t/s` / `prefill t/s` и метриками GPU/CPU,
+   `MEMORY_CALIBRATIONS`. Никаких бесконечных `request_repaint()`: перерисовка по
+   событиям/анимациям/телеметрии (`request_repaint_after`). Опрос телеметрии — в фоновом
+   потоке, не в UI-потоке; тяжёлые вычисления и блокирующий HTTP — не в UI-потоке. Смена
+   бэкенда — через `BackendDriver`, без перезапуска UI и потери черновиков.
 9. **Крейты и зависимости.** Новые зависимости — через `cargo add` под актуальный
    тулчейн и в самый узкий крейт; не тащить `tokio`, `reqwest`, GUI-фреймворки или
    C++-биндинги в общие крейты. `Cargo.lock` коммитится. Комментарии, имена и тексты
@@ -117,6 +133,11 @@ cargo run -p app-gui
 - `hw-telemetry`: smoke-тест на реальной машине (RAM/CPU/текущий процесс); отсутствие
   GPU/драйвера не ошибка. Учитывать, что на Windows iGPU может отдаваться несколько раз
   с разными LUID — дубли интегрированных адаптеров схлопываются.
+- `app-gui`: headless-тесты inline-Markdown, палитры, пустого состояния (default) и
+  demo-логики под `--features demo` (оценка памяти, MoE `-ot`, send/regenerate/cancel,
+  завершение decode, сброс телеметрии). **Живой запуск окна — только после явного вопроса
+  пользователю:** он параллельно использует ПК; не запускать GUI для «проверки наживую»
+  без его согласия. Компиляция, clippy и headless-тесты окно не открывают.
 
 ## Git
 
@@ -124,4 +145,6 @@ cargo run -p app-gui
   `test:`, `chore:` (например, `feat: add GGUF inspector crate`).
 - Не коммитить `target/`, локальные БД (`*.db*`, `*.sqlite*`), `*.gguf`, `.env*`.
 - Перед коммитом: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`.
+  `cargo test --workspace`; для изменений в `app-gui` дополнительно
+  `cargo clippy -p app-gui --all-targets --features demo -- -D warnings` и
+  `cargo test -p app-gui --features demo`.
